@@ -1,0 +1,510 @@
+name: ErrorOS-HyperOS ROM Build Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'Direct download link (ZIP) or source file path'
+        required: true
+        type: string
+      toolbox_mode:
+        description: 'root = ROM root (SukiSU) + Error OS Toolbox; kaorios = no root + Kaorios Toolbox'
+        required: true
+        type: choice
+        options:
+          - root
+          - kaorios
+        default: root
+
+permissions:
+  contents: write
+
+env:
+  INPUT_URL: ${{ inputs.input_url }}
+
+jobs:
+  build:
+    name: Initialize
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          root-reserve-mb: 4096
+          temp-reserve-mb: 2048
+          swap-size-mb: 1024
+          build-mount-path: ${{ github.workspace }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mark workspace safe for git
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          git config --global --add safe.directory '*' || true
+
+      - name: Write build info
+        run: |
+          mkdir -p out build
+          {
+            echo "workflow=Error OS ROM Build"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "sha=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "toolbox_mode=${{ inputs.toolbox_mode }}"
+            echo "input_url=${{ inputs.input_url }}"
+            echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > build/ci_build_info.txt
+          {
+            echo "## Build info"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Toolbox mode: \`${{ inputs.toolbox_mode }}\`"
+            echo "- Input: \`${{ inputs.input_url }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build ROM (Arch Linux container)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_OWNER_ID || secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+          TOOLBOX_MODE: ${{ inputs.toolbox_mode }}
+        run: |
+          set -euo pipefail
+          chmod -R 777 . || true
+          set +e
+          docker run --rm --privileged \
+            -e INPUT_URL="$INPUT_URL" \
+            -e TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" \
+            -e TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+            -e TELEGRAM_GROUP_ID="$TELEGRAM_GROUP_ID" \
+            -e TELEGRAM_TOPIC_ID="$TELEGRAM_TOPIC_ID" \
+            -e GITHUB_REPOSITORY="${{ github.repository }}" \
+            -e TOOLBOX_MODE="$TOOLBOX_MODE" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            archlinux:latest \
+            bash -lc '
+              set -euo pipefail
+              echo "[ci] Preparing Arch keyring and base packages..."
+              pacman -Sy --noconfirm archlinux-keyring >/dev/null 2>&1 || true
+              pacman-key --init >/dev/null 2>&1 || true
+              pacman-key --populate archlinux >/dev/null 2>&1 || true
+              pacman -Sy --noconfirm --needed git sudo python rclone curl ca-certificates
+              echo "[ci] Running setup.sh..."
+              if [ "$(id -u)" -eq 0 ]; then bash setup.sh; else sudo bash setup.sh; fi
+              git config --global --add safe.directory "$PWD" || true
+              git config --global --add safe.directory "*" || true
+              if [ -f config.env ]; then
+                mode="${TOOLBOX_MODE:-root}"
+                case "$mode" in root|kaorios) ;; *) mode=root ;; esac
+                if grep -q "^toolbox_mode=" config.env; then
+                  sed -i "s|^toolbox_mode=.*|toolbox_mode=${mode}|" config.env
+                else
+                  echo "toolbox_mode=${mode}" >> config.env
+                fi
+                echo "[ci] toolbox_mode=${mode}"
+              fi
+              echo "[ci] Starting build..."
+              bash build.sh "$INPUT_URL" "$GITHUB_REPOSITORY" "xiaomi" "iabi" "${TELEGRAM_BOT_TOKEN:-}" "${TELEGRAM_CHAT_ID:-}" "${TELEGRAM_GROUP_ID:-}" "${TELEGRAM_TOPIC_ID:-}" 2>&1 | tee -a build/build.log
+            '
+          docker_rc=$?
+          set -e
+          # Container may create root-owned files; fix perms so later steps/artifacts can read/write.
+          chmod -R a+rwX build bin/ddevice out 2>/dev/null || sudo chmod -R a+rwX build bin/ddevice out 2>/dev/null || true
+          exit $docker_rc
+
+      - name: Upload ROM to Google Drive
+        id: upload_gdrive
+        if: always()
+        continue-on-error: true
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          GDRIVE_DIR: ${{ secrets.GDRIVE_DIR }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "Chua cau hinh RCLONE_CONF -> bo qua Google Drive"
+            exit 0
+          fi
+
+          if [ ! -f bin/ddevice/output_zip.txt ]; then
+            echo "Khong thay output_zip.txt -> bo qua Google Drive"
+            exit 0
+          fi
+          ROM_ZIP_PATH="out/$(cat bin/ddevice/output_zip.txt)"
+          if [ ! -f "$ROM_ZIP_PATH" ]; then
+            echo "Khong thay file ROM: $ROM_ZIP_PATH"
+            exit 0
+          fi
+
+          if ! command -v rclone >/dev/null 2>&1; then
+            echo "Installing rclone..."
+            curl -fsSL https://rclone.org/install.sh | sudo bash || true
+          fi
+          if ! command -v rclone >/dev/null 2>&1; then
+            echo "rclone unavailable -> bo qua Google Drive"
+            exit 0
+          fi
+
+          DEST="${GDRIVE_DIR:-gdrive: ErrorOS-HyperOS}"
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+
+          echo "Upload len Google Drive: $DEST"
+          rclone copy "$ROM_ZIP_PATH" "$DEST" --drive-chunk-size 256M --retries 3 --low-level-retries 10 --stats 30s --stats-one-line
+
+          LINK=$(rclone link "$DEST/$(basename "$ROM_ZIP_PATH")" 2>/dev/null || true)
+          if [ -z "$LINK" ]; then
+            echo "Upload xong nhung khong tao duoc link chia se"
+            exit 0
+          fi
+
+          echo "Download link (Drive): $LINK"
+          echo "DOWNLOAD_LINK=$LINK" >> "$GITHUB_ENV"
+
+      - name: Upload ROM to Gofile.io
+        if: success()
+        id: upload_gofile
+        continue-on-error: true
+        run: |
+          if [ ! -f bin/ddevice/output_zip.txt ]; then
+            echo "Khong thay output_zip.txt -> bo qua Gofile"
+            exit 0
+          fi
+          ROM_ZIP_PATH="out/$(cat bin/ddevice/output_zip.txt)"
+          if [ ! -f "$ROM_ZIP_PATH" ]; then
+            echo "Khong thay file ROM: $ROM_ZIP_PATH"
+            exit 0
+          fi
+
+          echo "Uploading to Gofile.io..."
+          SERVER=$(curl -fsS https://api.gofile.io/servers 2>/dev/null | grep -oP '(?<="server":")[^"]+' | head -1 || true)
+          if [ -z "$SERVER" ]; then
+            SERVER="store1"
+            echo "Using fallback Gofile server: $SERVER"
+          else
+            echo "Using Gofile server: $SERVER"
+          fi
+
+          RESPONSE=$(curl -fsS -F "file=@$ROM_ZIP_PATH" "https://$SERVER.gofile.io/uploadFile" || true)
+          echo "Gofile response: $RESPONSE"
+
+          GOFILE_LINK=$(echo "$RESPONSE" | grep -oP '(?<="downloadPage":")[^"]+' | head -1 || true)
+          if [ -z "$GOFILE_LINK" ]; then
+            echo "Gofile upload that bai hoac khong tra ve link"
+            exit 0
+          fi
+
+          echo "Download link (Gofile): $GOFILE_LINK"
+          echo "GOFILE_LINK=$GOFILE_LINK" >> "$GITHUB_ENV"
+          if [ -z "${DOWNLOAD_LINK:-}" ]; then
+            echo "DOWNLOAD_LINK=$GOFILE_LINK" >> "$GITHUB_ENV"
+          fi
+
+      - name: Split ROM for GitHub Release (1.5GB)
+        id: split_rom
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+
+          if [ ! -f bin/ddevice/output_zip.txt ]; then
+            echo "Khong thay output_zip.txt -> bo qua GitHub Release"
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ROM_NAME="$(tr -d '\r\n' < bin/ddevice/output_zip.txt)"
+          ROM_ZIP_PATH="out/${ROM_NAME}"
+          if [ ! -f "$ROM_ZIP_PATH" ]; then
+            echo "Khong thay file ROM: $ROM_ZIP_PATH"
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Giai phong file trung gian truoc khi chia nho de tranh tran dung luong runner
+          rm -rf build/baserom 2>/dev/null || true
+
+          rm -rf release_parts
+          mkdir -p release_parts
+
+          FILE_SIZE=$(stat -c%s "$ROM_ZIP_PATH")
+          SPLIT_BYTES=$((1500 * 1024 * 1024)) # 1500 MiB (~1.5 GB, an toan duoi gioi han 2GB cua GitHub)
+
+          IS_SPLIT="false"
+          if [ "$FILE_SIZE" -gt "$SPLIT_BYTES" ]; then
+            echo "File lon hon 1.5GB (${FILE_SIZE} bytes) -> chia nho moi phan 1500M..."
+            split -b 1500M --numeric-suffixes=1 --suffix-length=3 "$ROM_ZIP_PATH" "release_parts/${ROM_NAME}."
+            IS_SPLIT="true"
+          else
+            echo "File <= 1.5GB (${FILE_SIZE} bytes) -> giu nguyen file goc..."
+            ln "$ROM_ZIP_PATH" "release_parts/${ROM_NAME}" 2>/dev/null || cp "$ROM_ZIP_PATH" "release_parts/${ROM_NAME}"
+          fi
+
+          # Tao file checksum SHA256 cho file ROM goc
+          sha256sum "$ROM_ZIP_PATH" | awk -v name="$ROM_NAME" '{print $1 "  " name}' > "release_parts/${ROM_NAME}.sha256"
+
+          ls -lh release_parts/
+
+          read_val() {
+            if [ -f "$1" ]; then tr -d '\r\n' < "$1"; else echo "$2"; fi
+          }
+
+          DEVICE_CODE="$(read_val bin/ddevice/device_code.txt "unknown")"
+          DEVICE_NAME="$(read_val bin/ddevice/device_name.txt "$DEVICE_CODE")"
+          ROM_VERSION="$(read_val bin/ddevice/rom_version.txt "build")"
+          ANDROID_VER="$(read_val bin/ddevice/androidver.txt "N/A")"
+          REGION="$(read_val bin/ddevice/device_type.txt "N/A")"
+          CHIP="$(read_val bin/ddevice/platform.txt "N/A")"
+          SEC_PATCH="$(read_val bin/ddevice/security_patch.txt "N/A")"
+          TOOLBOX_MODE="${{ inputs.toolbox_mode }}"
+
+          RAW_TAG="${DEVICE_CODE}-${ROM_VERSION}-${TOOLBOX_MODE}-${GITHUB_RUN_ID}"
+          RELEASE_TAG="$(echo "$RAW_TAG" | tr ' /:@' '-' | tr -cd 'A-Za-z0-9._-' | sed 's/-\+/-/g; s/^-//; s/-$//')"
+          if [ -z "$RELEASE_TAG" ]; then
+            RELEASE_TAG="build-${GITHUB_RUN_ID}"
+          fi
+          RELEASE_NAME="${DEVICE_NAME} (${DEVICE_CODE}) - ${ROM_VERSION} [${TOOLBOX_MODE}]"
+
+          {
+            echo "## Error OS ROM Release"
+            echo "- **Device:** ${DEVICE_NAME} (\`${DEVICE_CODE}\`)"
+            echo "- **ROM Version:** \`${ROM_VERSION}\`"
+            echo "- **Android:** ${ANDROID_VER} | **Region:** ${REGION}"
+            echo "- **Chip:** ${CHIP} | **Security Patch:** ${SEC_PATCH}"
+            echo "- **Toolbox Mode:** \`${TOOLBOX_MODE}\`"
+            echo "- **File:** \`${ROM_NAME}\`"
+            if [ "$IS_SPLIT" = "true" ]; then
+              echo ""
+              echo "### Huong dan ghep file (1.5GB/part)"
+              echo "Tai toan bo cac phan \`${ROM_NAME}.001\`, \`${ROM_NAME}.002\`, ... vao cung mot thu muc:"
+              echo "- **Windows (7-Zip) / Android (ZArchiver):** Chon file \`.001\` -> **Combine / Extract**."
+              echo "- **Linux / macOS / Termux:**"
+              echo '```bash'
+              echo "cat \"${ROM_NAME}\".[0-9][0-9][0-9] > \"${ROM_NAME}\""
+              echo '```'
+              echo "- **Windows (CMD):**"
+              echo '```cmd'
+              echo "copy /b \"${ROM_NAME}.0??\" \"${ROM_NAME}\""
+              echo '```'
+            fi
+          } > build/release_notes.md
+
+          echo "has_files=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        id: gh_release
+        if: success() && steps.split_rom.outputs.has_files == 'true'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.split_rom.outputs.tag }}
+          name: ${{ steps.split_rom.outputs.name }}
+          body_path: build/release_notes.md
+          files: release_parts/*
+          draft: false
+          prerelease: false
+
+      - name: Send Telegram notification
+        if: always()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_OWNER_ID || secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+          RELEASE_LINK: ${{ steps.gh_release.outputs.url }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          NOTIFY_LOG="build/telegram_notify.log"
+          touch "$NOTIFY_LOG" 2>/dev/null || sudo touch "$NOTIFY_LOG" 2>/dev/null || true
+          chmod 666 "$NOTIFY_LOG" 2>/dev/null || sudo chmod 666 "$NOTIFY_LOG" 2>/dev/null || true
+          exec > >(tee -a "$NOTIFY_LOG") 2>&1
+
+          echo "[notify] === Telegram notify start ==="
+          echo "[notify] time=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          echo "[notify] job_status=${{ job.status }}"
+          echo "[notify] DOWNLOAD_LINK=${DOWNLOAD_LINK:-<empty>}"
+          echo "[notify] GOFILE_LINK=${GOFILE_LINK:-<empty>}"
+          echo "[notify] RELEASE_LINK=${RELEASE_LINK:-<empty>}"
+
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            echo "[notify] skip: TELEGRAM_BOT_TOKEN is not set"
+            exit 0
+          fi
+
+          PY_BIN=""
+          if command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python3)"
+          elif command -v python >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+          else
+            echo "[notify] python not found on host, attempting to install..."
+            sudo apt-get update >/dev/null 2>&1 || true
+            sudo apt-get install -y python3 python3-pip >/dev/null 2>&1 || true
+            if command -v python3 >/dev/null 2>&1; then
+              PY_BIN="$(command -v python3)"
+            elif command -v python >/dev/null 2>&1; then
+              PY_BIN="$(command -v python)"
+            fi
+          fi
+
+          if [ -z "$PY_BIN" ]; then
+            echo "[notify] skip: python is unavailable; cannot send Telegram notification"
+            exit 0
+          fi
+
+          "$PY_BIN" -m pip install --quiet requests >/dev/null 2>&1 || true
+
+          "$PY_BIN" - << 'PYTHON'
+          import os
+          import glob
+          import requests
+
+          bot_token = (os.environ.get('TELEGRAM_BOT_TOKEN') or '').strip()
+          chat_id = (os.environ.get('TELEGRAM_CHAT_ID') or '').strip()
+          group_id = (os.environ.get('TELEGRAM_GROUP_ID') or '').strip()
+          topic_id = (os.environ.get('TELEGRAM_TOPIC_ID') or '').strip()
+          download_link = (os.environ.get('DOWNLOAD_LINK') or '').strip()
+          gofile_link = (os.environ.get('GOFILE_LINK') or '').strip()
+          release_link = (os.environ.get('RELEASE_LINK') or '').strip()
+
+          def read_first(path):
+              try:
+                  with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                      return f.read().strip()
+              except Exception:
+                  return ''
+
+          device_code = read_first('bin/ddevice/device_code.txt') or 'N/A'
+          device_name = read_first('bin/ddevice/device_name.txt') or device_code
+          rom_version = read_first('bin/ddevice/rom_version.txt') or 'N/A'
+          android_ver = read_first('bin/ddevice/androidver.txt') or 'N/A'
+          region = read_first('bin/ddevice/device_type.txt') or 'N/A'
+          chip = read_first('bin/ddevice/platform.txt') or 'N/A'
+          security_patch = read_first('bin/ddevice/security_patch.txt') or 'N/A'
+
+          zip_name = ''
+          out_dir = os.path.join('out')
+          if os.path.isdir(out_dir):
+              files = sorted(glob.glob(os.path.join(out_dir, '*.zip')), key=os.path.getmtime, reverse=True)
+              if files:
+                  zip_name = os.path.basename(files[0])
+
+          caption = (
+              f"Device: {device_name} ({device_code})\n"
+              f"ROM: {rom_version}\n"
+              f"Android: {android_ver} | Region: {region}\n"
+              f"Chip: {chip} | Security: {security_patch}\n"
+          )
+          if zip_name:
+              caption += f"File: {zip_name}\n"
+          if download_link:
+              caption += f"Drive: {download_link}\n"
+          if gofile_link:
+              caption += f"Gofile: {gofile_link}\n"
+          if release_link:
+              caption += f"GitHub Release: {release_link}\n"
+          if not download_link and not gofile_link and not release_link:
+              caption += "Build completed but no download link available.\n"
+
+          def send(target_chat_id, use_topic=False):
+              if not target_chat_id:
+                  print(f"[notify:skip] missing chat id (topic={use_topic})")
+                  return False
+              payload = {'chat_id': target_chat_id, 'caption': caption[:1024]}
+              if use_topic and topic_id:
+                  payload['message_thread_id'] = topic_id
+              photo_candidates = sorted(glob.glob('*.jpg') + glob.glob('*.jpeg') + glob.glob('*.png'))
+              try:
+                  if photo_candidates:
+                      with open(photo_candidates[0], 'rb') as photo:
+                          r = requests.post(
+                              f'https://api.telegram.org/bot{bot_token}/sendPhoto',
+                              data=payload,
+                              files={'photo': photo},
+                              timeout=30,
+                          )
+                  else:
+                      payload['text'] = caption[:4096]
+                      r = requests.post(
+                          f'https://api.telegram.org/bot{bot_token}/sendMessage',
+                          data=payload,
+                          timeout=30,
+                      )
+                  print(f"[notify:{'group' if use_topic else 'main'}] status={r.status_code} body={r.text[:300]}")
+                  return r.ok
+              except Exception as e:
+                  print(f"[notify:{'group' if use_topic else 'main'}] error={e}")
+                  return False
+
+          ok_main = send(chat_id, use_topic=False) if chat_id else None
+          ok_group = send(group_id, use_topic=True) if group_id else None
+          if ok_main is False and ok_group is False:
+              print('[notify] warning: failed to send Telegram notification to configured targets')
+          elif ok_main is False and not group_id:
+              print('[notify] warning: failed to send Telegram notification')
+          elif group_id and ok_group is False and ok_main is not False:
+              print('[notify] group notification failed, but main notification succeeded or was not configured')
+          PYTHON
+
+      - name: Finalize build summary
+        if: always()
+        env:
+          RELEASE_LINK: ${{ steps.gh_release.outputs.url }}
+        run: |
+          {
+            echo "## Build result"
+            echo "- Job status: \`${{ job.status }}\`"
+            if [ -f bin/ddevice/output_zip.txt ]; then echo "- Output: \`$(cat bin/ddevice/output_zip.txt)\`"; fi
+            if [ -n "${DOWNLOAD_LINK:-}" ]; then echo "- Drive: ${DOWNLOAD_LINK}"; fi
+            if [ -n "${GOFILE_LINK:-}" ]; then echo "- Gofile: ${GOFILE_LINK}"; fi
+            if [ -n "${RELEASE_LINK:-}" ]; then echo "- GitHub Release: ${RELEASE_LINK}"; fi
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            build/build.log
+            build/ci_build_info.txt
+            build/telegram_notify.log
+            bin/ddevice/*.txt
+            bin/ddevice/romtype.txt
+            config.env
+
+      - name: Upload build metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-metadata-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            build/ci_build_info.txt
+            bin/ddevice/output_zip.txt
+            bin/ddevice/*.txt
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Keep lightweight metadata if artifacts step failed early; heavy dirs removed.
+          rm -rf out release_parts build/baserom 2>/dev/null || true
+          find build -maxdepth 1 -type f \( -name '*.img' -o -name '*.img.*' \) -delete 2>/dev/null || true
