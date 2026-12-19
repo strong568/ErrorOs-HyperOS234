@@ -33,10 +33,10 @@ $SUDO pacman -S --noconfirm --needed xmlstarlet erofs-utils e2fsprogs brotli zst
 
 check unzip aria2c 7z zip java python3 zstd bc xmlstarlet
 
-# Dọn dẹp môi trường trước khi build
-rm -rf $work_dir/out
-rm -rf $work_dir/build
-mkdir -p $work_dir/out
+# Dọn dẹp môi trường trước khi build (giữ lại build/build.log và build/ci_build_info.txt của CI)
+rm -rf "$work_dir/out"
+mkdir -p "$work_dir/out" "$work_dir/build"
+find "$work_dir/build" -mindepth 1 -maxdepth 1 ! -name 'build.log' ! -name 'ci_build_info.txt' -exec rm -rf {} + 2>/dev/null || true
 
 # Kiểm tra dung lượng trước khi tải/extract ROM
 df -h / "$work_dir"
@@ -376,7 +376,7 @@ rm -rf config
 rm -rf build/baserom/payload.bin build/baserom/super.img
 
 # Kỹ thuật ép tên: Làm sạch hậu tố NT/INT và ép về tên thương hiệu riêng
-MY_BRAND_NAME="Error OS"
+MY_BRAND_NAME="ErrorOS-HyperOS"
 echo "$MY_BRAND_NAME" > $work_dir/bin/ddevice/os_type.txt
 echo "$MY_BRAND_NAME" > $work_dir/bin/ddevice/brand.txt
 
@@ -534,4 +534,24 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 # Workflow CI chạy build.sh; nếu không gọi pack/upload thì sẽ không có
 # out/*.zip và bin/ddevice/output_zip.txt để upload/notify.
 bash "$work_dir/packROM.sh" || { error "packROM.sh thất bại"; exit 1; }
+
+# Đảm bảo tên file ZIP luôn có tiền tố ErrorOS-HyperOS_ và không chứa dấu cách
+if [ -f "$work_dir/bin/ddevice/output_zip.txt" ]; then
+    old_zip_name="$(tr -d '\r\n' < "$work_dir/bin/ddevice/output_zip.txt")"
+    if [ -n "$old_zip_name" ] && [ -f "$work_dir/out/$old_zip_name" ]; then
+        if [[ "$old_zip_name" == ErrorOS-HyperOS_* ]]; then
+            new_zip_name="$old_zip_name"
+        else
+            new_zip_name="$(echo "$old_zip_name" | sed -E 's/^Error[[:space:]_-]*OS([[:space:]_-]*HyperOS)?[[:space:]_-]*/ErrorOS-HyperOS_/')"
+            [[ "$new_zip_name" != ErrorOS-HyperOS_* ]] && new_zip_name="ErrorOS-HyperOS_${old_zip_name}"
+        fi
+        new_zip_name="${new_zip_name// /_}"
+        if [ "$old_zip_name" != "$new_zip_name" ]; then
+            mv "$work_dir/out/$old_zip_name" "$work_dir/out/$new_zip_name"
+            printf '%s\n' "$new_zip_name" > "$work_dir/bin/ddevice/output_zip.txt"
+            info "Đã chuẩn hóa tên ROM: $old_zip_name -> $new_zip_name"
+        fi
+    fi
+fi
+
 bash "$work_dir/uploadROM.sh" || { error "uploadROM.sh thất bại"; exit 1; }
