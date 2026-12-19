@@ -314,11 +314,13 @@ jobs:
 
           DEVICE_CODE="$(read_val bin/ddevice/device_code.txt "unknown")"
           DEVICE_NAME="$(read_val bin/ddevice/device_name.txt "$DEVICE_CODE")"
-          ROM_VERSION="$(read_val bin/ddevice/rom_version.txt "")"
+          ROM_VERSION="$(read_val bin/ddevice/base_rom_code.txt "")"
+          [ -z "$ROM_VERSION" ] && ROM_VERSION="$(read_val bin/ddevice/rom_version.txt "")"
           if [ -z "$ROM_VERSION" ]; then
             ROM_VERSION="$(echo "$ROM_NAME" | grep -oE '(OS|V)[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.[A-Z0-9]+' | head -n 1 || true)"
           fi
           ROM_VERSION="${ROM_VERSION:-build}"
+
           ANDROID_VER="$(read_val bin/ddevice/androidver.txt "N/A")"
           REGION="$(read_val bin/ddevice/device_type.txt "N/A")"
           CHIP="$(read_val bin/ddevice/platform.txt "N/A")"
@@ -462,7 +464,7 @@ jobs:
 
           device_code = read_first('bin/ddevice/device_code.txt') or 'N/A'
           device_name = read_first('bin/ddevice/device_name.txt') or device_code
-          rom_version = read_first('bin/ddevice/rom_version.txt') or 'N/A'
+          rom_version = read_first('bin/ddevice/base_rom_code.txt') or read_first('bin/ddevice/rom_version.txt') or 'N/A'
           android_ver = read_first('bin/ddevice/androidver.txt') or 'N/A'
           region = read_first('bin/ddevice/device_type.txt') or 'N/A'
           chip = read_first('bin/ddevice/platform.txt') or 'N/A'
