@@ -131,18 +131,22 @@ jobs:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           GDRIVE_DIR: ${{ secrets.GDRIVE_DIR }}
         run: |
+          set -u
           if [ -z "$RCLONE_CONF" ]; then
             echo "Chua cau hinh RCLONE_CONF -> bo qua Google Drive"
+            echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
             exit 0
           fi
 
           if [ ! -f bin/ddevice/output_zip.txt ]; then
             echo "Khong thay output_zip.txt -> bo qua Google Drive"
+            echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
             exit 0
           fi
           ROM_ZIP_PATH="out/$(cat bin/ddevice/output_zip.txt)"
           if [ ! -f "$ROM_ZIP_PATH" ]; then
             echo "Khong thay file ROM: $ROM_ZIP_PATH"
+            echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -152,6 +156,7 @@ jobs:
           fi
           if ! command -v rclone >/dev/null 2>&1; then
             echo "rclone unavailable -> bo qua Google Drive"
+            echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -160,16 +165,30 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
 
           echo "Upload len Google Drive: $DEST"
-          rclone copy "$ROM_ZIP_PATH" "$DEST" --drive-chunk-size 256M --retries 3 --low-level-retries 10 --stats 30s --stats-one-line
-
-          LINK=$(rclone link "$DEST/$(basename "$ROM_ZIP_PATH")" 2>/dev/null || true)
-          if [ -z "$LINK" ]; then
-            echo "Upload xong nhung khong tao duoc link chia se"
-            exit 0
+          if rclone copy "$ROM_ZIP_PATH" "$DEST" \
+            --drive-chunk-size 64M \
+            --transfers 1 \
+            --checkers 2 \
+            --tpslimit 4 \
+            --tpslimit-burst 8 \
+            --retries 2 \
+            --low-level-retries 3 \
+            --retries-sleep 15s \
+            --stats 30s \
+            --stats-one-line; then
+            LINK=$(rclone link "$DEST/$(basename "$ROM_ZIP_PATH")" 2>/dev/null || true)
+            if [ -n "$LINK" ]; then
+              echo "Download link (Drive): $LINK"
+              echo "DOWNLOAD_LINK=$LINK" >> "$GITHUB_ENV"
+              echo "GDRIVE_STATUS=ok" >> "$GITHUB_ENV"
+            else
+              echo "Upload xong nhung khong tao duoc link chia se"
+              echo "GDRIVE_STATUS=uploaded_no_link" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "::warning::Google Drive upload failed (likely HTTP 429 rate-limit on runner IP); fallback to Gofile/Release."
+            echo "GDRIVE_STATUS=rate_limited_or_failed" >> "$GITHUB_ENV"
           fi
-
-          echo "Download link (Drive): $LINK"
-          echo "DOWNLOAD_LINK=$LINK" >> "$GITHUB_ENV"
 
       - name: Upload ROM to Gofile.io
         if: success()
