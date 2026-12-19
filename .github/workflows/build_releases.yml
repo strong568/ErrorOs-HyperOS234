@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir -p out build
           {
-            echo "workflow=Error OS ROM Build"
+            echo "workflow=ErrorOS-HyperOS ROM Build"
             echo "run_id=${GITHUB_RUN_ID}"
             echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
             echo "sha=${GITHUB_SHA}"
@@ -123,6 +123,39 @@ jobs:
           chmod -R a+rwX build bin/ddevice out 2>/dev/null || sudo chmod -R a+rwX build bin/ddevice out 2>/dev/null || true
           exit $docker_rc
 
+      - name: Rename output ROM (ErrorOS-HyperOS_)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f bin/ddevice/output_zip.txt ]; then
+            echo "Khong thay output_zip.txt -> bo qua doi ten"
+            exit 0
+          fi
+
+          OLD_NAME="$(tr -d '\r\n' < bin/ddevice/output_zip.txt)"
+          if [ -z "$OLD_NAME" ] || [ ! -f "out/${OLD_NAME}" ]; then
+            echo "Khong thay file out/${OLD_NAME} -> bo qua doi ten"
+            exit 0
+          fi
+
+          if [[ "$OLD_NAME" == ErrorOS-HyperOS_* ]]; then
+            NEW_NAME="$OLD_NAME"
+          else
+            NEW_NAME="$(echo "$OLD_NAME" | sed -E 's/^Error[[:space:]_-]*OS[[:space:]_-]*/ErrorOS-HyperOS_/')"
+            if [[ "$NEW_NAME" != ErrorOS-HyperOS_* ]]; then
+              NEW_NAME="ErrorOS-HyperOS_${OLD_NAME}"
+            fi
+          fi
+          NEW_NAME="${NEW_NAME// /_}"
+
+          if [ "$OLD_NAME" != "$NEW_NAME" ]; then
+            mv "out/${OLD_NAME}" "out/${NEW_NAME}"
+            printf '%s\n' "$NEW_NAME" > bin/ddevice/output_zip.txt
+            echo "Da doi ten file ROM: ${OLD_NAME} -> ${NEW_NAME}"
+          else
+            echo "Ten file ROM da dung dinh dang: ${NEW_NAME}"
+          fi
+
       - name: Upload ROM to Google Drive
         id: upload_gdrive
         if: always()
@@ -143,7 +176,7 @@ jobs:
             echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
             exit 0
           fi
-          ROM_ZIP_PATH="out/$(cat bin/ddevice/output_zip.txt)"
+          ROM_ZIP_PATH="out/$(tr -d '\r\n' < bin/ddevice/output_zip.txt)"
           if [ ! -f "$ROM_ZIP_PATH" ]; then
             echo "Khong thay file ROM: $ROM_ZIP_PATH"
             echo "GDRIVE_STATUS=skipped" >> "$GITHUB_ENV"
@@ -179,6 +212,7 @@ jobs:
             LINK=$(rclone link "$DEST/$(basename "$ROM_ZIP_PATH")" 2>/dev/null || true)
             if [ -n "$LINK" ]; then
               echo "Download link (Drive): $LINK"
+              echo "GDRIVE_LINK=$LINK" >> "$GITHUB_ENV"
               echo "DOWNLOAD_LINK=$LINK" >> "$GITHUB_ENV"
               echo "GDRIVE_STATUS=ok" >> "$GITHUB_ENV"
             else
@@ -199,7 +233,7 @@ jobs:
             echo "Khong thay output_zip.txt -> bo qua Gofile"
             exit 0
           fi
-          ROM_ZIP_PATH="out/$(cat bin/ddevice/output_zip.txt)"
+          ROM_ZIP_PATH="out/$(tr -d '\r\n' < bin/ddevice/output_zip.txt)"
           if [ ! -f "$ROM_ZIP_PATH" ]; then
             echo "Khong thay file ROM: $ROM_ZIP_PATH"
             exit 0
@@ -280,7 +314,11 @@ jobs:
 
           DEVICE_CODE="$(read_val bin/ddevice/device_code.txt "unknown")"
           DEVICE_NAME="$(read_val bin/ddevice/device_name.txt "$DEVICE_CODE")"
-          ROM_VERSION="$(read_val bin/ddevice/rom_version.txt "build")"
+          ROM_VERSION="$(read_val bin/ddevice/rom_version.txt "")"
+          if [ -z "$ROM_VERSION" ]; then
+            ROM_VERSION="$(echo "$ROM_NAME" | grep -oE '(OS|V)[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.[A-Z0-9]+' | head -n 1 || true)"
+          fi
+          ROM_VERSION="${ROM_VERSION:-build}"
           ANDROID_VER="$(read_val bin/ddevice/androidver.txt "N/A")"
           REGION="$(read_val bin/ddevice/device_type.txt "N/A")"
           CHIP="$(read_val bin/ddevice/platform.txt "N/A")"
@@ -295,13 +333,26 @@ jobs:
           RELEASE_NAME="${DEVICE_NAME} (${DEVICE_CODE}) - ${ROM_VERSION} [${TOOLBOX_MODE}]"
 
           {
-            echo "## Error OS ROM Release"
+            echo "## ErrorOS-HyperOS ROM Release"
             echo "- **Device:** ${DEVICE_NAME} (\`${DEVICE_CODE}\`)"
             echo "- **ROM Version:** \`${ROM_VERSION}\`"
             echo "- **Android:** ${ANDROID_VER} | **Region:** ${REGION}"
             echo "- **Chip:** ${CHIP} | **Security Patch:** ${SEC_PATCH}"
             echo "- **Toolbox Mode:** \`${TOOLBOX_MODE}\`"
             echo "- **File:** \`${ROM_NAME}\`"
+            echo ""
+            echo "### Links"
+            echo "- **ROM gốc (Input):** ${INPUT_URL:-N/A}"
+            if [ -n "${GDRIVE_LINK:-}" ]; then
+              echo "- **Google Drive:** ${GDRIVE_LINK}"
+            else
+              echo "- **Google Drive:** N/A (\`${GDRIVE_STATUS:-skipped}\`)"
+            fi
+            if [ -n "${GOFILE_LINK:-}" ]; then
+              echo "- **Gofile:** ${GOFILE_LINK}"
+            else
+              echo "- **Gofile:** N/A"
+            fi
             if [ "$IS_SPLIT" = "true" ]; then
               echo ""
               echo "### Huong dan ghep file (1.5GB/part)"
@@ -356,7 +407,7 @@ jobs:
           echo "[notify] === Telegram notify start ==="
           echo "[notify] time=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           echo "[notify] job_status=${{ job.status }}"
-          echo "[notify] DOWNLOAD_LINK=${DOWNLOAD_LINK:-<empty>}"
+          echo "[notify] GDRIVE_LINK=${GDRIVE_LINK:-<empty>}"
           echo "[notify] GOFILE_LINK=${GOFILE_LINK:-<empty>}"
           echo "[notify] RELEASE_LINK=${RELEASE_LINK:-<empty>}"
 
@@ -397,7 +448,8 @@ jobs:
           chat_id = (os.environ.get('TELEGRAM_CHAT_ID') or '').strip()
           group_id = (os.environ.get('TELEGRAM_GROUP_ID') or '').strip()
           topic_id = (os.environ.get('TELEGRAM_TOPIC_ID') or '').strip()
-          download_link = (os.environ.get('DOWNLOAD_LINK') or '').strip()
+          input_url = (os.environ.get('INPUT_URL') or '').strip()
+          gdrive_link = (os.environ.get('GDRIVE_LINK') or '').strip()
           gofile_link = (os.environ.get('GOFILE_LINK') or '').strip()
           release_link = (os.environ.get('RELEASE_LINK') or '').strip()
 
@@ -431,13 +483,15 @@ jobs:
           )
           if zip_name:
               caption += f"File: {zip_name}\n"
-          if download_link:
-              caption += f"Drive: {download_link}\n"
+          if input_url:
+              caption += f"Source ROM: {input_url}\n"
+          if gdrive_link:
+              caption += f"Drive: {gdrive_link}\n"
           if gofile_link:
               caption += f"Gofile: {gofile_link}\n"
           if release_link:
               caption += f"GitHub Release: {release_link}\n"
-          if not download_link and not gofile_link and not release_link:
+          if not gdrive_link and not gofile_link and not release_link:
               caption += "Build completed but no download link available.\n"
 
           def send(target_chat_id, use_topic=False):
@@ -488,8 +542,13 @@ jobs:
           {
             echo "## Build result"
             echo "- Job status: \`${{ job.status }}\`"
+            echo "- Input ROM: ${INPUT_URL:-N/A}"
             if [ -f bin/ddevice/output_zip.txt ]; then echo "- Output: \`$(cat bin/ddevice/output_zip.txt)\`"; fi
-            if [ -n "${DOWNLOAD_LINK:-}" ]; then echo "- Drive: ${DOWNLOAD_LINK}"; fi
+            if [ -n "${GDRIVE_LINK:-}" ]; then
+              echo "- Drive: ${GDRIVE_LINK}"
+            else
+              echo "- Drive: N/A (\`${GDRIVE_STATUS:-skipped}\`)"
+            fi
             if [ -n "${GOFILE_LINK:-}" ]; then echo "- Gofile: ${GOFILE_LINK}"; fi
             if [ -n "${RELEASE_LINK:-}" ]; then echo "- GitHub Release: ${RELEASE_LINK}"; fi
           } >> "$GITHUB_STEP_SUMMARY" || true
