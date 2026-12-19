@@ -155,7 +155,7 @@ jobs:
             exit 0
           fi
 
-          DEST="${GDRIVE_DIR:-gdrive: ErrorOS-HyperOS}"
+          DEST="${GDRIVE_DIR:-gdrive:ErrorOS-HyperOS}"
           mkdir -p "$HOME/.config/rclone"
           printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
 
