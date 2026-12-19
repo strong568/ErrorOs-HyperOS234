@@ -1,0 +1,112 @@
+name: Test Rclone Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_dir:
+        description: 'Ghi đè GDRIVE_DIR để test (để trống sẽ dùng secrets.GDRIVE_DIR)'
+        required: false
+        type: string
+        default: ''
+      keep_test_file:
+        description: 'Giữ lại file test trên Drive sau khi chạy xong?'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  test-rclone:
+    name: Verify Rclone & GDrive
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install rclone
+        run: |
+          if ! command -v rclone >/dev/null 2>&1; then
+            echo "Đang cài đặt rclone..."
+            curl -fsSL https://rclone.org/install.sh | sudo bash
+          fi
+          rclone version
+
+      - name: Setup rclone config & check secrets
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          GDRIVE_DIR: ${{ secrets.GDRIVE_DIR }}
+          INPUT_DIR: ${{ inputs.test_dir }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${RCLONE_CONF}" ]; then
+            echo "::error::Secret RCLONE_CONF đang trống hoặc chưa được cấu hình!"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+
+          echo "=== Danh sách remote trong RCLONE_CONF ==="
+          rclone listremotes
+
+          # Ưu tiên input -> secret -> mặc định (đã bỏ dấu cách sau dấu :)
+          if [ -n "${INPUT_DIR}" ]; then
+            DEST="${INPUT_DIR}"
+          elif [ -n "${GDRIVE_DIR}" ]; then
+            DEST="${GDRIVE_DIR}"
+          else
+            DEST="gdrive:ErrorOS-HyperOS"
+          fi
+
+          echo "DEST=${DEST}" >> "$GITHUB_ENV"
+          echo "=== Thư mục đích sẽ test: ${DEST} ==="
+
+          # Kiểm tra kết nối tới remote
+          REMOTE_NAME="${DEST%%:*}:"
+          echo "=== Kiểm tra dung lượng/kết nối remote ${REMOTE_NAME} ==="
+          rclone about "${REMOTE_NAME}" || true
+
+          echo "=== Kiểm tra danh sách file hiện có trong ${DEST} ==="
+          rclone lsd "${DEST}" || echo "(Thư mục chưa tồn tại hoặc trống — rclone sẽ tự tạo khi copy)"
+
+      - name: Upload, link & verify test file
+        env:
+          KEEP_FILE: ${{ inputs.keep_test_file }}
+        run: |
+          set -euo pipefail
+
+          TEST_FILE="rclone_test_${GITHUB_RUN_ID}.txt"
+          cat << EOF > "${TEST_FILE}"
+          Rclone GitHub Actions test OK!
+          Repo: ${GITHUB_REPOSITORY}
+          Run ID: ${GITHUB_RUN_ID}
+          Time (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+
+          echo "=== 1. Upload ${TEST_FILE} lên ${DEST} ==="
+          rclone copy "${TEST_FILE}" "${DEST}" \
+            --drive-chunk-size 64M \
+            --retries 3 \
+            --low-level-retries 10 \
+            -v
+
+          echo "=== 2. Kiểm tra file vừa upload ==="
+          rclone ls "${DEST}/${TEST_FILE}"
+
+          echo "=== 3. Tạo link chia sẻ (rclone link) ==="
+          LINK=$(rclone link "${DEST}/${TEST_FILE}" 2>&1 || true)
+          echo "Kết quả link: ${LINK}"
+
+          {
+            echo "## Kết quả test Rclone"
+            echo "- **Thư mục đích:** \`${DEST}\`"
+            echo "- **File test:** \`${TEST_FILE}\`"
+            echo "- **Link chia sẻ:** ${LINK}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${KEEP_FILE}" != "true" ]; then
+            echo "=== 4. Xóa file test trên Drive ==="
+            rclone deletefile "${DEST}/${TEST_FILE}" -v
+            echo "Đã dọn dẹp xong file test."
+          else
+            echo "Giữ lại file test theo tùy chọn keep_test_file=true."
+          fi
+          
