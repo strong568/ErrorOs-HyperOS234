@@ -535,23 +535,5 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 # out/*.zip và bin/ddevice/output_zip.txt để upload/notify.
 bash "$work_dir/packROM.sh" || { error "packROM.sh thất bại"; exit 1; }
 
-# Đảm bảo tên file ZIP luôn có tiền tố ErrorOS-HyperOS_ và không chứa dấu cách
-if [ -f "$work_dir/bin/ddevice/output_zip.txt" ]; then
-    old_zip_name="$(tr -d '\r\n' < "$work_dir/bin/ddevice/output_zip.txt")"
-    if [ -n "$old_zip_name" ] && [ -f "$work_dir/out/$old_zip_name" ]; then
-        if [[ "$old_zip_name" == ErrorOS-HyperOS_* ]]; then
-            new_zip_name="$old_zip_name"
-        else
-            new_zip_name="$(echo "$old_zip_name" | sed -E 's/^Error[[:space:]_-]*OS([[:space:]_-]*HyperOS)?[[:space:]_-]*/ErrorOS-HyperOS_/')"
-            [[ "$new_zip_name" != ErrorOS-HyperOS_* ]] && new_zip_name="ErrorOS-HyperOS_${old_zip_name}"
-        fi
-        new_zip_name="${new_zip_name// /_}"
-        if [ "$old_zip_name" != "$new_zip_name" ]; then
-            mv "$work_dir/out/$old_zip_name" "$work_dir/out/$new_zip_name"
-            printf '%s\n' "$new_zip_name" > "$work_dir/bin/ddevice/output_zip.txt"
-            info "Đã chuẩn hóa tên ROM: $old_zip_name -> $new_zip_name"
-        fi
-    fi
-fi
 
 bash "$work_dir/uploadROM.sh" || { error "uploadROM.sh thất bại"; exit 1; }

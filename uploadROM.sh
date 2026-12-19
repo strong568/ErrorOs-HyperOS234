@@ -120,7 +120,8 @@ repack "Done"
 
 # Định dạng tên file output zip
 build_date=$(TZ=Asia/Ho_Chi_Minh date +%d%m%Y_%H%M)
-final_zip_name="Error OS_${device_code}_${base_rom_code}_${build_date}.zip"
+final_zip_name="ErrorOS-HyperOS_${device_code}_${base_rom_code}_${build_date}.zip"
+final_zip_name="${final_zip_name// /_}"
 
 find "$target_out_dir" -exec touch -t 200901010000.00 {} + 2>/dev/null || true
 mkdir -p "$work_dir/out"
@@ -133,8 +134,12 @@ if [ $zip_rc -ne 0 ] || [ ! -f "$work_dir/out/$final_zip_name" ]; then
     exit 1
 fi
 
+# Giải phóng thư mục tạm (~5-7GB) ngay sau khi đóng zip xong
+rm -rf "$target_out_dir"
+
 repack "Build completed"
 repack "Output: $work_dir/out/$final_zip_name"
 
 mkdir -p "$work_dir/bin/ddevice"
 echo "$final_zip_name" > "$work_dir/bin/ddevice/output_zip.txt"
+
